@@ -125,8 +125,28 @@ jobs:
           #include "native_uia_session.hpp"
           #include "native_edit_state.hpp"
           using Microsoft::WRL::ComPtr;
-          std::atomic<HWND> root{nullptr}, writable{nullptr}, readonlyEdit{nullptr}, disabledEdit{nullptr}, passwordEdit{nullptr};
+          std::atomic<HWND> root{nullptr}, writable{nullptr}, readonlyEdit{nullptr}, disabledEdit{nullptr}, passwordEdit{nullptr}, submitButton{nullptr};
+          bool childMode=false;
+          unsigned acceptedCount=0;
+          constexpr uint32_t LocalAck=0x4c4f4341;
           LRESULT CALLBACK WindowProc(HWND w, UINT m, WPARAM p, LPARAM l) {
+            if(m==WM_COMMAND && childMode) {
+              if(LOWORD(p)==101 && HIWORD(p)==EN_CHANGE && reinterpret_cast<HWND>(l)==writable.load()) {
+                wchar_t buf[64]{};
+                GetWindowTextW(writable.load(),buf,64);
+                EnableWindow(submitButton.load(),wcscmp(buf,L"local fixture only")==0 && acceptedCount==0);
+              }
+              if(LOWORD(p)==105 && HIWORD(p)==BN_CLICKED && reinterpret_cast<HWND>(l)==submitButton.load()) {
+                wchar_t buf[64]{};
+                GetWindowTextW(writable.load(),buf,64);
+                if(acceptedCount==0 && wcscmp(buf,L"local fixture only")==0) {
+                  ++acceptedCount;
+                  EnableWindow(submitButton.load(),FALSE);
+                  uint32_t ack=LocalAck; DWORD n=0;
+                  WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),&ack,sizeof(ack),&n,nullptr);
+                }
+              }
+            }
             if(m==WM_DESTROY) { PostQuitMessage(0); return 0; }
             return DefWindowProcW(w,m,p,l);
           }
@@ -134,7 +154,7 @@ jobs:
             WNDCLASSW wc{}; wc.lpfnWndProc=WindowProc; wc.hInstance=GetModuleHandleW(nullptr); wc.lpszClassName=L"SyntheticEditFixture";
             if(RegisterClassW(&wc)) {
               HWND w=CreateWindowW(wc.lpszClassName,L"Local synthetic edit test",WS_OVERLAPPEDWINDOW,
-                50,50,440,220,nullptr,nullptr,wc.hInstance,nullptr);
+                50,50,440,300,nullptr,nullptr,wc.hInstance,nullptr);
               if(w) {
                 HWND a=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL,
                   20,20,320,28,w,reinterpret_cast<HMENU>(101),wc.hInstance,nullptr);
@@ -144,9 +164,11 @@ jobs:
                   20,110,320,28,w,reinterpret_cast<HMENU>(103),wc.hInstance,nullptr);
                 HWND d=CreateWindowExW(0,L"EDIT",L"fixture",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_PASSWORD,
                   20,145,320,28,w,reinterpret_cast<HMENU>(104),wc.hInstance,nullptr);
-                if(a && b && c && d) {
+                HWND e=CreateWindowExW(0,L"BUTTON",L"Local fixture action",WS_CHILD|WS_VISIBLE|WS_DISABLED|BS_PUSHBUTTON,
+                  20,185,320,28,w,reinterpret_cast<HMENU>(105),wc.hInstance,nullptr);
+                if(a && b && c && d && e) {
                   ShowWindow(w,SW_SHOWNOACTIVATE); UpdateWindow(w);
-                  writable.store(a); readonlyEdit.store(b); disabledEdit.store(c); passwordEdit.store(d); root.store(w);
+                  writable.store(a); readonlyEdit.store(b); disabledEdit.store(c); passwordEdit.store(d); submitButton.store(e); root.store(w);
                 } else DestroyWindow(w);
               }
             }
@@ -193,8 +215,9 @@ jobs:
           }
           // Only the child created by this executable is inspected. No external
           // window discovery, commands, or caller-selected target.
-          struct FixtureHandles { uint64_t root, empty, ro, disabled, password; };
+          struct FixtureHandles { uint64_t root, empty, ro, disabled, password, button; };
           int ChildFixture() {
+            childMode=true;
             HANDLE signal=CreateEventW(nullptr,TRUE,FALSE,nullptr);
             if(!signal) return 2;
             std::thread ui(Fixture,signal);
@@ -203,7 +226,7 @@ jobs:
             HWND w=root.load();
             if(!w) { ui.join(); return 2; }
             FixtureHandles h{reinterpret_cast<uint64_t>(w),reinterpret_cast<uint64_t>(writable.load()),
-              reinterpret_cast<uint64_t>(readonlyEdit.load()),reinterpret_cast<uint64_t>(disabledEdit.load()),reinterpret_cast<uint64_t>(passwordEdit.load())};
+              reinterpret_cast<uint64_t>(readonlyEdit.load()),reinterpret_cast<uint64_t>(disabledEdit.load()),reinterpret_cast<uint64_t>(passwordEdit.load()),reinterpret_cast<uint64_t>(submitButton.load())};
             DWORD bytes=0;
             BOOL sent=WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),&h,sizeof(h),&bytes,nullptr);
             if(!sent || bytes!=sizeof(h)) PostMessageW(w,WM_CLOSE,0,0);
@@ -236,7 +259,6 @@ jobs:
               }
               Sleep(50);
             }
-            CloseHandle(reader);
             HWND w=reinterpret_cast<HWND>(h.root);
             auto belongs=[&](uint64_t raw) {
               HWND x=reinterpret_cast<HWND>(raw); DWORD pid=0;
@@ -246,7 +268,8 @@ jobs:
             bool owns=received && belongs(h.root) && belongs(h.empty) && belongs(h.ro) &&
                       belongs(h.disabled) && belongs(h.password) && h.empty!=h.ro &&
                       h.empty!=h.disabled && h.empty!=h.password && h.ro!=h.disabled &&
-                      h.ro!=h.password && h.disabled!=h.password;
+                      h.ro!=h.password && h.disabled!=h.password && belongs(h.button) &&
+                      h.button!=h.root && h.button!=h.empty && h.button!=h.ro && h.button!=h.disabled && h.button!=h.password;
             std::cout<<"CROSS_PROCESS_IDENTITY="<<owns<<std::endl;
             if(owns) {
               NativeUiaSession session;
@@ -257,8 +280,51 @@ jobs:
                 bool d=ExpectState(u,reinterpret_cast<HWND>(h.password),pi.dwProcessId,EditState::Password,"cross_password");
                 bool e=ExpectState(u,reinterpret_cast<HWND>(h.empty),GetCurrentProcessId(),EditState::WrongProcess,"cross_wrong_pid");
                 pass=a&&b&&c&&d&&e;
+                // Act only on this executable's exact private child fixture.
+                if(pass) {
+                  ComPtr<IUIAutomationElement> edit, button;
+                  ComPtr<IUIAutomationValuePattern> value;
+                  ComPtr<IUIAutomationInvokePattern> invoke;
+                  int buttonPid=0; CONTROLTYPEID kind=0; BOOL enabled=TRUE;
+                  bool ready=SUCCEEDED(u->ElementFromHandle(reinterpret_cast<HWND>(h.empty),edit.GetAddressOf())) && edit &&
+                    SUCCEEDED(u->ElementFromHandle(reinterpret_cast<HWND>(h.button),button.GetAddressOf())) && button &&
+                    SUCCEEDED(button->get_CurrentProcessId(&buttonPid)) && static_cast<DWORD>(buttonPid)==pi.dwProcessId &&
+                    SUCCEEDED(button->get_CurrentControlType(&kind)) && kind==UIA_ButtonControlTypeId &&
+                    SUCCEEDED(button->get_CurrentIsEnabled(&enabled)) && !enabled &&
+                    SUCCEEDED(edit->GetCurrentPatternAs(UIA_ValuePatternId,IID_PPV_ARGS(value.GetAddressOf()))) && value &&
+                    ValueEquals(value.Get(),L"");
+                  DWORD avail=0;
+                  bool noEarlyAck=PeekNamedPipe(reader,nullptr,0,nullptr,&avail,nullptr) && avail==0;
+                  ready=ready && noEarlyAck && belongs(h.empty) && belongs(h.button) &&
+                    SUCCEEDED(value->SetValue(L"local fixture only")) && ValueEquals(value.Get(),L"local fixture only");
+                  enabled=FALSE;
+                  ready=ready && SUCCEEDED(button->get_CurrentIsEnabled(&enabled)) && enabled &&
+                    SUCCEEDED(button->GetCurrentPatternAs(UIA_InvokePatternId,IID_PPV_ARGS(invoke.GetAddressOf()))) && invoke &&
+                    belongs(h.empty) && belongs(h.button);
+                  std::cout<<"LOCAL_BUTTON_READY="<<ready<<std::endl;
+                  bool returned=ready && SUCCEEDED(invoke->Invoke());
+                  std::cout<<"LOCAL_INVOKE_RETURNED="<<returned<<std::endl;
+                  uint32_t ack=0; bool acknowledged=false;
+                  ULONGLONG deadline=GetTickCount64()+4000;
+                  while(returned && GetTickCount64()<deadline && WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT) {
+                    avail=0;
+                    if(!PeekNamedPipe(reader,nullptr,0,nullptr,&avail,nullptr)) break;
+                    if(avail>=sizeof(ack)) {
+                      DWORD n=0; acknowledged=ReadFile(reader,&ack,sizeof(ack),&n,nullptr) && n==sizeof(ack) && ack==LocalAck;
+                      break;
+                    }
+                    Sleep(25);
+                  }
+                  enabled=TRUE;
+                  bool disabledAfter=acknowledged && SUCCEEDED(button->get_CurrentIsEnabled(&enabled)) && !enabled;
+                  avail=0;
+                  bool noExtra=PeekNamedPipe(reader,nullptr,0,nullptr,&avail,nullptr) && avail==0;
+                  std::cout<<"LOCAL_FIXTURE_ACK="<<acknowledged<<" DISABLED_AFTER="<<disabledAfter<<" NO_EXTRA_ACK="<<noExtra<<std::endl;
+                  pass=returned&&acknowledged&&disabledAfter&&noExtra;
+                }
               }
             }
+            CloseHandle(reader);
             // Clean up the exact child process we started; never target other apps.
             if(owns && belongs(h.root)) PostMessageW(w,WM_CLOSE,0,0);
             if(WaitForSingleObject(pi.hProcess,2000)!=WAIT_OBJECT_0) {
@@ -267,7 +333,7 @@ jobs:
             DWORD code=2;
             if(!GetExitCodeProcess(pi.hProcess,&code)||code!=0) pass=false;
             CloseHandle(pi.hProcess);
-            std::cout<<"CROSS_PROCESS_READONLY="<<pass<<std::endl;
+            std::cout<<"CROSS_PROCESS_LOCAL_ACTION="<<pass<<std::endl;
             return pass;
           }
           int main(int argc, char** argv) {
