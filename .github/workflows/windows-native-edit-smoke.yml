@@ -392,6 +392,106 @@ jobs:
               if (!$p.WaitForExit(45000)) { $p.Kill(); $p.WaitForExit(); throw 'Fixture deadline exceeded' }
               if ($p.ExitCode -ne 0) { throw "Fixture exit code $($p.ExitCode)" }
             } finally { $p.Dispose() }
+            @'
+          using System;
+          using System.IO;
+          using System.Diagnostics;
+          using System.Threading.Tasks;
+          using System.Windows.Automation;
+          using System.Runtime.InteropServices;
+          
+          public static class ManagedFixtureComparison {
+              [DllImport("user32.dll")]
+              private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+              [DllImport("user32.dll")]
+              private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+              private static byte[] ReadFixed(Stream stream, int length) {
+                  byte[] data = new byte[length];
+                  Stopwatch clock = Stopwatch.StartNew();
+                  int offset = 0;
+                  while (offset < length) {
+                      int remaining = 5000 - (int)clock.ElapsedMilliseconds;
+                      if (remaining <= 0) throw new TimeoutException();
+                      Task<int> read = stream.ReadAsync(data, offset, length - offset);
+                      if (!read.Wait(remaining) || read.Result <= 0) throw new IOException("Fixture protocol");
+                      offset += read.Result;
+                  }
+                  return data;
+              }
+              private static void Require(bool condition, string stage) {
+                  if (!condition) throw new InvalidOperationException(stage);
+                  Console.WriteLine("MANAGED_" + stage + "=1");
+              }
+              private static bool Owns(IntPtr hwnd, IntPtr root, int expectedPid) {
+                  uint owner;
+                  return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out owner) != 0 &&
+                      owner == (uint)expectedPid && GetAncestor(hwnd, 2) == root;
+              }
+              public static void Run(string folder) {
+                  // Only the synthetic executable built in this job. No application search.
+                  var start = new ProcessStartInfo(Path.Combine(folder, "build", "Release", "smoke.exe"), "--fixture-child");
+                  start.UseShellExecute = false;
+                  start.RedirectStandardOutput = true;
+                  start.CreateNoWindow = true;
+                  using (Process child = Process.Start(start)) {
+                      try {
+                          Stream output = child.StandardOutput.BaseStream;
+                          byte[] handles = ReadFixed(output, 48);
+                          IntPtr root = new IntPtr(BitConverter.ToInt64(handles, 0));
+                          IntPtr edit = new IntPtr(BitConverter.ToInt64(handles, 8));
+                          IntPtr button = new IntPtr(BitConverter.ToInt64(handles, 40));
+                          Require(root != edit && root != button && edit != button &&
+                              Owns(root, root, child.Id) && Owns(edit, root, child.Id) &&
+                              Owns(button, root, child.Id), "FIXTURE_IDENTITY");
+                          AutomationElement e = AutomationElement.FromHandle(edit);
+                          AutomationElement b = AutomationElement.FromHandle(button);
+                          Require(e != null && b != null && e.Current.ProcessId == child.Id &&
+                              b.Current.ProcessId == child.Id, "UIA_PID");
+                          Console.WriteLine("MANAGED_EDIT_TYPE=" + e.Current.ControlType.ProgrammaticName);
+                          Console.WriteLine("MANAGED_BUTTON_TYPE=" + b.Current.ControlType.ProgrammaticName);
+                          Require(e.Current.ControlType == ControlType.Edit && b.Current.ControlType == ControlType.Button,
+                              "CONTROL_TYPES");
+                          Require(e.Current.IsEnabled && !e.Current.IsPassword && !b.Current.IsEnabled, "PREWRITE");
+                          object raw;
+                          Require(e.TryGetCurrentPattern(ValuePattern.Pattern, out raw), "VALUE_PATTERN");
+                          ValuePattern value = raw as ValuePattern;
+                          Require(value != null && !value.Current.IsReadOnly && value.Current.Value == "", "EMPTY");
+                          Require(Owns(edit, root, child.Id) && Owns(button, root, child.Id), "PREWRITE_IDENTITY");
+                          value.SetValue("local fixture only");
+                          Require(value.Current.Value == "local fixture only", "DRAFT");
+                          Require(b.Current.IsEnabled, "BUTTON_ENABLED");
+                          Require(b.TryGetCurrentPattern(InvokePattern.Pattern, out raw), "INVOKE_PATTERN");
+                          InvokePattern invoke = raw as InvokePattern;
+                          Require(invoke != null && Owns(edit, root, child.Id) && Owns(button, root, child.Id) &&
+                              value.Current.Value == "local fixture only" && b.Current.IsEnabled, "PREINVOKE");
+                          invoke.Invoke();
+                          Console.WriteLine("MANAGED_INVOKE_RETURNED=1");
+                          Require(BitConverter.ToUInt32(ReadFixed(output, 4), 0) == 0x4c4f4341, "FIXTURE_ACK");
+                          Require(!b.Current.IsEnabled, "DISABLED_AFTER");
+                      } finally {
+                          if (!child.HasExited) { child.Kill(); child.WaitForExit(2000); }
+                      }
+                  }
+              }
+          }
+          '@ | Set-Content -LiteralPath (Join-Path $dir 'ManagedFixtureComparison.cs') -Encoding ascii
+            @'
+          param([string]$Folder)
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+          $refs = @(
+              [System.Windows.Automation.AutomationElement].Assembly.Location,
+              [System.Windows.Automation.AutomationElementIdentifiers].Assembly.Location,
+              [System.Windows.Rect].Assembly.Location,
+              'System.dll', 'System.Core.dll'
+          )
+          Add-Type -Path (Join-Path $Folder 'ManagedFixtureComparison.cs') -ReferencedAssemblies $refs
+          Write-Output 'MANAGED_COMPILE_PASS'
+          [ManagedFixtureComparison]::Run($Folder)
+          Write-Output 'MANAGED_FIXTURE_PASS'
+          '@ | Set-Content -LiteralPath (Join-Path $dir 'managed-check.ps1') -Encoding ascii
+            & (Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe') -NoProfile -MTA -File (Join-Path $dir 'managed-check.ps1') -Folder $dir
+            if ($LASTEXITCODE -ne 0) { throw 'Managed fixture comparison failed' }
           } finally {
             Remove-Item -LiteralPath $dir -Recurse -Force
           }
