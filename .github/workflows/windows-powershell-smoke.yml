@@ -1,0 +1,98 @@
+name: Windows PowerShell accessibility smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/windows-powershell-smoke.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Verify Windows PowerShell and parser
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Output 'WINDOWS_RUNNER_STARTED'
+          Write-Output "PS=$($PSVersionTable.PSVersion)"
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'Expected Windows PowerShell 5.1' }
+          $tokens = $null; $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseInput('$value = [string]::Empty; if ($value -ceq "") { $true }', [ref]$tokens, [ref]$errors)
+          if ($errors.Count -ne 0) { throw 'Synthetic parser test failed' }
+          Write-Output 'SYNTHETIC_PARSE_PASS'
+          Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+          $null = [System.Windows.Automation.ValuePattern]
+          Write-Output 'UIA_ASSEMBLIES_PASS'
+      - name: Check ValuePattern on an isolated local fixture
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+          $dir = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $script = Join-Path $dir 'fixture.ps1'
+          $p = $null
+          try {
+            @'
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Windows.Forms
+          $form = New-Object System.Windows.Forms.Form
+          $form.Text = 'Local synthetic accessibility fixture'
+          $edit = New-Object System.Windows.Forms.TextBox
+          $edit.Name = 'SyntheticEdit'
+          $edit.Text = ''
+          $edit.Dock = 'Top'
+          $form.Controls.Add($edit)
+          $readonly = New-Object System.Windows.Forms.TextBox
+          $readonly.Name = 'SyntheticReadOnly'
+          $readonly.Text = 'fixture'
+          $readonly.ReadOnly = $true
+          $readonly.Dock = 'Bottom'
+          $form.Controls.Add($readonly)
+          $timer = New-Object System.Windows.Forms.Timer
+          $timer.Interval = 45000
+          $timer.Add_Tick({ $form.Close() })
+          $timer.Start()
+          [void]$form.ShowDialog()
+          $timer.Dispose()
+          $form.Dispose()
+          '@ | Set-Content -LiteralPath $script -Encoding UTF8
+            $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile','-STA','-File',('"' + $script + '"')) -PassThru
+            $deadline = [DateTime]::UtcNow.AddSeconds(20)
+            do {
+              Start-Sleep -Milliseconds 250
+              $p.Refresh()
+              if ($p.HasExited) { throw 'Fixture exited early' }
+              $hwnd = $p.MainWindowHandle
+            } while ($hwnd -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $deadline)
+            if ($hwnd -eq [IntPtr]::Zero) { throw 'Fixture window unavailable' }
+            $ae = [System.Windows.Automation.AutomationElement]
+            $root = $ae::FromHandle($hwnd)
+            if ($root.Current.ProcessId -ne $p.Id) { throw 'Fixture identity mismatch' }
+            $condition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
+            $edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+            if ($edits.Count -ne 2) { throw 'Expected two synthetic edit controls' }
+            $writable = $null; $readonlyCount = 0
+            foreach ($edit in $edits) {
+              if ($edit.Current.ProcessId -ne $p.Id) { throw 'Unexpected process' }
+              $value = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+              if ($value.Current.IsReadOnly) { $readonlyCount++ }
+              else {
+                if ($null -ne $writable) { throw 'Ambiguous writable edit' }
+                $writable = $value
+              }
+            }
+            if ($readonlyCount -ne 1 -or $null -eq $writable) { throw 'Read-only distinction failed' }
+            if ($writable.Current.Value -cne '') { throw 'Synthetic empty value mismatch' }
+            $writable.SetValue('synthetic sample')
+            if ($writable.Current.Value -cne 'synthetic sample') { throw 'Synthetic round trip failed' }
+            Write-Output 'SYNTHETIC_VALUE_PATTERN_PASS'
+          } finally {
+            if ($null -ne $p) {
+              $p.Refresh()
+              if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() }
+              $p.Dispose()
+            }
+            Remove-Item -LiteralPath $dir -Recurse -Force
+          }
