@@ -1,0 +1,128 @@
+name: Native Windows edit accessibility smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/windows-native-edit-smoke.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Build and execute independent synthetic Win32 EDIT test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          try {
+            @'
+          cmake_minimum_required(VERSION 3.15)
+          project(NativeEditSmoke LANGUAGES CXX)
+          add_executable(smoke smoke.cpp)
+          target_compile_features(smoke PRIVATE cxx_std_17)
+          target_link_libraries(smoke PRIVATE ole32 oleaut32 user32 uiautomationcore uuid)
+          '@ | Set-Content -LiteralPath (Join-Path $dir 'CMakeLists.txt') -Encoding ascii
+            @'
+          #define NOMINMAX
+          #include <windows.h>
+          #include <UIAutomation.h>
+          #include <wrl/client.h>
+          #include <atomic>
+          #include <iostream>
+          #include <thread>
+          #include <cwchar>
+          using Microsoft::WRL::ComPtr;
+          std::atomic<HWND> root{nullptr}, writable{nullptr}, readonlyEdit{nullptr};
+          LRESULT CALLBACK WindowProc(HWND w, UINT m, WPARAM p, LPARAM l) {
+            if(m==WM_DESTROY) { PostQuitMessage(0); return 0; }
+            return DefWindowProcW(w,m,p,l);
+          }
+          void Fixture(HANDLE signal) {
+            WNDCLASSW wc{}; wc.lpfnWndProc=WindowProc; wc.hInstance=GetModuleHandleW(nullptr); wc.lpszClassName=L"SyntheticEditFixture";
+            if(RegisterClassW(&wc)) {
+              HWND w=CreateWindowW(wc.lpszClassName,L"Local synthetic edit test",WS_OVERLAPPEDWINDOW,
+                50,50,440,220,nullptr,nullptr,wc.hInstance,nullptr);
+              if(w) {
+                HWND a=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL,
+                  20,20,320,28,w,reinterpret_cast<HMENU>(101),wc.hInstance,nullptr);
+                HWND b=CreateWindowExW(0,L"EDIT",L"fixture",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL|ES_READONLY,
+                  20,70,320,28,w,reinterpret_cast<HMENU>(102),wc.hInstance,nullptr);
+                if(a && b) {
+                  ShowWindow(w,SW_SHOWNOACTIVATE); UpdateWindow(w);
+                  writable.store(a); readonlyEdit.store(b); root.store(w);
+                } else DestroyWindow(w);
+              }
+            }
+            SetEvent(signal);
+            if(!root.load()) return;
+            MSG msg{}; while(GetMessageW(&msg,nullptr,0,0)>0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+          }
+          bool ValueEquals(IUIAutomationValuePattern* v,const wchar_t* expected) {
+            BSTR b=nullptr; HRESULT hr=v->get_CurrentValue(&b);
+            bool ok=SUCCEEDED(hr) && (!b ? *expected==0 : wcscmp(b,expected)==0);
+            SysFreeString(b); return ok;
+          }
+          bool Check(IUIAutomation* u, HWND h, bool expectedReadOnly) {
+            DWORD owner=0; GetWindowThreadProcessId(h,&owner);
+            if(!IsWindow(h) || owner!=GetCurrentProcessId()) return false;
+            ComPtr<IUIAutomationElement> e;
+            HRESULT hr=u->ElementFromHandle(h,e.GetAddressOf());
+            if(FAILED(hr) || !e) { std::cerr<<"ElementFromHandle HRESULT="<<std::hex<<hr<<std::endl; return false; }
+            int pid=0; CONTROLTYPEID type=0; BOOL enabled=FALSE;
+            if(FAILED(e->get_CurrentProcessId(&pid)) || FAILED(e->get_CurrentControlType(&type)) || FAILED(e->get_CurrentIsEnabled(&enabled))) return false;
+            std::cout<<"NATIVE_ELEMENT pid_ok="<<(static_cast<DWORD>(pid)==owner)<<" type="<<type<<" enabled="<<enabled<<std::endl;
+            if(static_cast<DWORD>(pid)!=owner || type!=UIA_EditControlTypeId || !enabled) return false;
+            ComPtr<IUIAutomationValuePattern> value;
+            hr=e->GetCurrentPatternAs(UIA_ValuePatternId,IID_PPV_ARGS(value.GetAddressOf()));
+            if(FAILED(hr) || !value) { std::cerr<<"ValuePattern HRESULT="<<std::hex<<hr<<std::endl; return false; }
+            BOOL ro=FALSE;
+            if(FAILED(value->get_CurrentIsReadOnly(&ro)) || (ro!=FALSE)!=expectedReadOnly) return false;
+            if(expectedReadOnly) return ValueEquals(value.Get(),L"fixture");
+            if(!ValueEquals(value.Get(),L"")) return false;
+            hr=value->SetValue(L"synthetic sample");
+            if(FAILED(hr) || !ValueEquals(value.Get(),L"synthetic sample")) return false;
+            // Independent readback from the fixture's own native edit.
+            wchar_t buf[64]{}; DWORD_PTR result=0;
+            if(!SendMessageTimeoutW(h,WM_GETTEXT,64,reinterpret_cast<LPARAM>(buf),SMTO_ABORTIFHUNG,2000,&result)) return false;
+            return wcscmp(buf,L"synthetic sample")==0;
+          }
+          int main() {
+            HANDLE signal=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+            if(!signal) return 2;
+            std::thread ui(Fixture,signal);
+            if(WaitForSingleObject(signal,5000)!=WAIT_OBJECT_0) { TerminateProcess(GetCurrentProcess(),2); return 2; }
+            CloseHandle(signal); HWND w=root.load(); bool pass=false;
+            HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            if(w && SUCCEEDED(init)) {
+              {
+                ComPtr<IUIAutomation> u; ComPtr<IUIAutomation2> u2;
+                HRESULT hr=CoCreateInstance(__uuidof(CUIAutomation8),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(u.GetAddressOf()));
+                if(SUCCEEDED(hr) && SUCCEEDED(u.As(&u2)) &&
+                   SUCCEEDED(u2->put_ConnectionTimeout(2000)) && SUCCEEDED(u2->put_TransactionTimeout(3000))) {
+                  bool a=Check(u.Get(),writable.load(),false), b=Check(u.Get(),readonlyEdit.load(),true);
+                  std::cout<<"NATIVE_WRITABLE="<<a<<" NATIVE_READONLY="<<b<<std::endl; pass=a&&b;
+                } else std::cerr<<"UIA initialization failed HRESULT="<<std::hex<<hr<<std::endl;
+              }
+            }
+            if(SUCCEEDED(init)) CoUninitialize();
+            if(w) PostMessageW(w,WM_CLOSE,0,0);
+            ui.join();
+            std::cout<<(pass?"NATIVE_VALUE_PATTERN_PASS":"NATIVE_VALUE_PATTERN_FAIL")<<std::endl;
+            return pass?0:1;
+          }
+          '@ | Set-Content -LiteralPath (Join-Path $dir 'smoke.cpp') -Encoding ascii
+            cmake -S $dir -B "$dir/build" -G 'Visual Studio 17 2022' -A x64
+            if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+            cmake --build "$dir/build" --config Release
+            if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+            $exe = Join-Path $dir 'build/Release/smoke.exe'
+            $p = Start-Process -FilePath $exe -NoNewWindow -PassThru
+            try {
+              if (!$p.WaitForExit(45000)) { $p.Kill(); $p.WaitForExit(); throw 'Fixture deadline exceeded' }
+              if ($p.ExitCode -ne 0) { throw "Fixture exit code $($p.ExitCode)" }
+            } finally { $p.Dispose() }
+          } finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+          }
