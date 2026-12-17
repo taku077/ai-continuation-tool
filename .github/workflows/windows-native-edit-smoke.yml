@@ -154,7 +154,7 @@ jobs:
             WNDCLASSW wc{}; wc.lpfnWndProc=WindowProc; wc.hInstance=GetModuleHandleW(nullptr); wc.lpszClassName=L"SyntheticEditFixture";
             if(RegisterClassW(&wc)) {
               HWND w=CreateWindowW(wc.lpszClassName,L"Local synthetic edit test",WS_OVERLAPPEDWINDOW,
-                50,50,440,300,nullptr,nullptr,wc.hInstance,nullptr);
+                50,50,440,370,nullptr,nullptr,wc.hInstance,nullptr);
               if(w) {
                 HWND a=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL,
                   20,20,320,28,w,reinterpret_cast<HMENU>(101),wc.hInstance,nullptr);
@@ -166,7 +166,11 @@ jobs:
                   20,145,320,28,w,reinterpret_cast<HMENU>(104),wc.hInstance,nullptr);
                 HWND e=CreateWindowExW(0,L"BUTTON",L"Local fixture action",WS_CHILD|WS_VISIBLE|WS_DISABLED|BS_PUSHBUTTON,
                   20,185,320,28,w,reinterpret_cast<HMENU>(105),wc.hInstance,nullptr);
-                if(a && b && c && d && e) {
+                HWND label=CreateWindowExW(0,L"STATIC",L"Fixture paused",WS_CHILD|WS_VISIBLE|SS_LEFT,
+                  20,225,320,22,w,reinterpret_cast<HMENU>(106),wc.hInstance,nullptr);
+                HWND marker=CreateWindowExW(0,L"BUTTON",L"Fixture resume marker",WS_CHILD|WS_VISIBLE|WS_DISABLED|BS_PUSHBUTTON,
+                  20,255,320,28,w,reinterpret_cast<HMENU>(107),wc.hInstance,nullptr);
+                if(a && b && c && d && e && label && marker) {
                   ShowWindow(w,SW_SHOWNOACTIVATE); UpdateWindow(w);
                   writable.store(a); readonlyEdit.store(b); disabledEdit.store(c); passwordEdit.store(d); submitButton.store(e); root.store(w);
                 } else DestroyWindow(w);
@@ -420,6 +424,49 @@ jobs:
               private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
               [DllImport("user32.dll")]
               private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+              [DllImport("user32.dll")]
+              private static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+              [DllImport("user32.dll")]
+              private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+              private static bool MarkerFound(AutomationElement root, string name, ControlType kind) {
+                  var condition = new AndCondition(
+                      new PropertyCondition(AutomationElement.NameProperty, name),
+                      new PropertyCondition(AutomationElement.ControlTypeProperty, kind),
+                      new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
+                  return root.FindAll(TreeScope.Descendants, condition).Count != 0;
+              }
+              private static void WaitMarker(AutomationElement root, bool label, bool button) {
+                  Stopwatch clock = Stopwatch.StartNew();
+                  while (clock.ElapsedMilliseconds < 3000) {
+                      if (MarkerFound(root,"Fixture paused",ControlType.Text) == label &&
+                          MarkerFound(root,"Fixture resume marker",ControlType.Button) == button) return;
+                      System.Threading.Thread.Sleep(50);
+                  }
+                  throw new InvalidOperationException("Marker visibility mismatch");
+              }
+              private static void CheckMarkers(IntPtr root, int pid) {
+                  IntPtr label = GetDlgItem(root,106);
+                  IntPtr marker = GetDlgItem(root,107);
+                  Require(label != marker && Owns(label,root,pid) && Owns(marker,root,pid),"MARKER_IDENTITY");
+                  AutomationElement window = AutomationElement.FromHandle(root);
+                  Require(window.Current.ProcessId == pid,"MARKER_ROOT");
+                  WaitMarker(window,true,true);
+                  Require(!AutomationElement.FromHandle(marker).Current.IsEnabled,"MARKER_DISABLED_VISIBLE");
+                  Require(!MarkerFound(window,"Fixture paused",ControlType.Button) &&
+                          !MarkerFound(window,"Fixture resume marker",ControlType.Text),"MARKER_TYPE_FILTER");
+                  ShowWindowAsync(label,0);
+                  WaitMarker(window,false,true);
+                  Require(true,"MARKER_BUTTON_ONLY");
+                  ShowWindowAsync(marker,0);
+                  WaitMarker(window,false,false);
+                  Require(true,"MARKER_BOTH_HIDDEN");
+                  ShowWindowAsync(label,4);
+                  WaitMarker(window,true,false);
+                  Require(true,"MARKER_LABEL_ONLY");
+                  ShowWindowAsync(label,0);
+                  WaitMarker(window,false,false);
+                  Require(true,"MARKER_CLEAR");
+              }
               private static byte[] ReadFixed(Stream stream, int length) {
                   byte[] data = new byte[length];
                   Stopwatch clock = Stopwatch.StartNew();
@@ -466,6 +513,7 @@ jobs:
                           Console.WriteLine("MANAGED_BUTTON_TYPE=" + b.Current.ControlType.ProgrammaticName);
                           Require(e.Current.ControlType == ControlType.Edit && b.Current.ControlType == ControlType.Button,
                               "CONTROL_TYPES");
+                          CheckMarkers(root,child.Id);
                           Require(e.Current.IsEnabled && !e.Current.IsPassword && !b.Current.IsEnabled, "PREWRITE");
                           object raw;
                           Require(e.TryGetCurrentPattern(ValuePattern.Pattern, out raw), "VALUE_PATTERN");
