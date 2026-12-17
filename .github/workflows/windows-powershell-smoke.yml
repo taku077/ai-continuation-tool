@@ -56,7 +56,7 @@ jobs:
           $timer.Interval = 45000
           $timer.Add_Tick({ $form.Close() })
           $timer.Start()
-          $form.Add_Shown({ [System.IO.File]::WriteAllText($HandlePath, $form.Handle.ToInt64().ToString([Globalization.CultureInfo]::InvariantCulture)) })
+          $form.Add_Shown({ [System.IO.File]::WriteAllLines($HandlePath, [string[]]@($form.Handle.ToInt64(), $edit.Handle.ToInt64(), $readonly.Handle.ToInt64())) })
           [void]$form.ShowDialog()
           $timer.Dispose()
           $form.Dispose()
@@ -70,20 +70,22 @@ jobs:
               $hwnd = [IntPtr]::Zero
               if (Test-Path -LiteralPath $handlePath) {
                 $raw = [System.IO.File]::ReadAllText($handlePath)
-                $n = [long]0
-                if ([long]::TryParse($raw, [ref]$n) -and $n -gt 0) { $hwnd = [IntPtr]::new($n) }
+                $parts = $raw.Trim() -split '\s+'
+                if ($parts.Count -eq 3 -and @($parts -notmatch '^\d+$').Count -eq 0) {
+                  $handles = @($parts | ForEach-Object { [IntPtr]::new([long]$_) })
+                  if (@($handles | Select-Object -Unique).Count -eq 3 -and ($handles -contains [IntPtr]::Zero) -eq $false) { $hwnd = $handles[0] }
+                }
               }
             } while ($hwnd -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $deadline)
             if ($hwnd -eq [IntPtr]::Zero) { throw 'Fixture window unavailable' }
             $ae = [System.Windows.Automation.AutomationElement]
             $root = $ae::FromHandle($hwnd)
             if ($root.Current.ProcessId -ne $p.Id) { throw 'Fixture identity mismatch' }
-            $condition = [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
-            $edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+            $edits = @($ae::FromHandle($handles[1]), $ae::FromHandle($handles[2]))
             if ($edits.Count -ne 2) { throw 'Expected two synthetic edit controls' }
             $writable = $null; $readonlyCount = 0
             foreach ($edit in $edits) {
-              if ($edit.Current.ProcessId -ne $p.Id) { throw 'Unexpected process' }
+              if ($edit.Current.ProcessId -ne $p.Id -or $edit.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) { throw 'Unexpected fixture element' }
               $value = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
               if ($value.Current.IsReadOnly) { $readonlyCount++ }
               else {
