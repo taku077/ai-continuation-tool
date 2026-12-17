@@ -24,7 +24,7 @@ jobs:
           Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
           $null = [System.Windows.Automation.ValuePattern]
           Write-Output 'UIA_ASSEMBLIES_PASS'
-      - name: Check ValuePattern on an isolated local fixture
+      - name: Check ValuePattern on native single-line EDIT fixture
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -41,22 +41,27 @@ jobs:
           Add-Type -AssemblyName System.Windows.Forms
           $form = New-Object System.Windows.Forms.Form
           $form.Text = 'Local synthetic accessibility fixture'
-          $edit = New-Object System.Windows.Forms.TextBox
-          $edit.Name = 'SyntheticEdit'
-          $edit.Text = ''
-          $edit.Dock = 'Top'
-          $form.Controls.Add($edit)
-          $readonly = New-Object System.Windows.Forms.TextBox
-          $readonly.Name = 'SyntheticReadOnly'
-          $readonly.Text = 'fixture'
-          $readonly.ReadOnly = $true
-          $readonly.Dock = 'Bottom'
-          $form.Controls.Add($readonly)
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NativeFixture {
+              [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+              public static extern IntPtr CreateWindowExW(uint ex, string cls, string text, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr id, IntPtr instance, IntPtr arg);
+              [DllImport("user32.dll")]
+              public static extern bool IsWindow(IntPtr hwnd);
+          }
+          "@
+          $form.Width = 440
+          $form.Height = 240
+          # Standard native single-line EDIT controls, not WinForms TextBox providers.
+          $w = [NativeFixture]::CreateWindowExW(0,'EDIT','',0x50810080,20,20,320,28,$form.Handle,[IntPtr]101,[IntPtr]::Zero,[IntPtr]::Zero)
+          $ro = [NativeFixture]::CreateWindowExW(0,'EDIT','fixture',0x50810880,20,75,320,28,$form.Handle,[IntPtr]102,[IntPtr]::Zero,[IntPtr]::Zero)
+          if ($w -eq [IntPtr]::Zero -or $ro -eq [IntPtr]::Zero) { throw 'Native EDIT creation failed' }
           $timer = New-Object System.Windows.Forms.Timer
           $timer.Interval = 45000
           $timer.Add_Tick({ $form.Close() })
           $timer.Start()
-          $form.Add_Shown({ [System.IO.File]::WriteAllLines($HandlePath, [string[]]@($form.Handle.ToInt64(), $edit.Handle.ToInt64(), $readonly.Handle.ToInt64())) })
+          $form.Add_Shown({ [System.IO.File]::WriteAllLines($HandlePath, [string[]]@($form.Handle.ToInt64(), $w.ToInt64(), $ro.ToInt64())) })
           [void]$form.ShowDialog()
           $timer.Dispose()
           $form.Dispose()
@@ -85,7 +90,12 @@ jobs:
             if ($edits.Count -ne 2) { throw 'Expected two synthetic edit controls' }
             $writable = $null; $readonlyCount = 0
             foreach ($edit in $edits) {
-              if ($edit.Current.ProcessId -ne $p.Id -or $edit.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) { throw 'Unexpected fixture element' }
+              $cur = $edit.Current
+              $pidOK = $cur.ProcessId -eq $p.Id
+              $typeOK = $cur.ControlType -eq [System.Windows.Automation.ControlType]::Edit
+              Write-Output ("FIXTURE_ELEMENT pid_ok={0} type={1} class={2} enabled={3}" -f $pidOK,$cur.ControlType.ProgrammaticName,$cur.ClassName,$cur.IsEnabled)
+              if (!$pidOK) { throw 'Fixture element PID mismatch' }
+              if (!$typeOK) { throw 'Fixture element type mismatch' }
               $value = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
               if ($value.Current.IsReadOnly) { $readonlyCount++ }
               else {
