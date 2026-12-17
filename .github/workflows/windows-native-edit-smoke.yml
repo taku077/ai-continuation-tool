@@ -25,6 +25,57 @@ jobs:
           target_link_libraries(smoke PRIVATE ole32 oleaut32 user32 uiautomationcore uuid)
           '@ | Set-Content -LiteralPath (Join-Path $dir 'CMakeLists.txt') -Encoding ascii
             @'
+          #pragma once
+          #include <windows.h>
+          #include <UIAutomation.h>
+          #include <wrl/client.h>
+          
+          // Own and destroy on the same non-UI thread. No target selection or actions.
+          class NativeUiaSession final {
+          public:
+              NativeUiaSession() noexcept : thread_(GetCurrentThreadId()) {
+                  const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                  status_ = init;
+                  if (FAILED(init)) return;
+                  initialized_ = true;
+                  status_ = CoCreateInstance(__uuidof(CUIAutomation8), nullptr,
+                      CLSCTX_INPROC_SERVER, IID_PPV_ARGS(automation_.GetAddressOf()));
+                  if (FAILED(status_)) return;
+                  Microsoft::WRL::ComPtr<IUIAutomation2> extended;
+                  status_ = automation_.As(&extended);
+                  if (FAILED(status_)) return;
+                  status_ = extended->put_ConnectionTimeout(2000);
+                  if (FAILED(status_)) return;
+                  status_ = extended->put_TransactionTimeout(3000);
+                  if (FAILED(status_)) return;
+                  DWORD connection = 0, transaction = 0;
+                  status_ = extended->get_ConnectionTimeout(&connection);
+                  if (FAILED(status_)) return;
+                  status_ = extended->get_TransactionTimeout(&transaction);
+                  if (SUCCEEDED(status_) && (connection != 2000 || transaction != 3000))
+                      status_ = E_FAIL;
+              }
+              ~NativeUiaSession() {
+                  automation_.Reset();
+                  if (initialized_) CoUninitialize();
+              }
+              NativeUiaSession(const NativeUiaSession&) = delete;
+              NativeUiaSession& operator=(const NativeUiaSession&) = delete;
+              NativeUiaSession(NativeUiaSession&&) = delete;
+              NativeUiaSession& operator=(NativeUiaSession&&) = delete;
+              HRESULT status() const noexcept { return status_; }
+              IUIAutomation* get() const noexcept {
+                  return GetCurrentThreadId() == thread_ && SUCCEEDED(status_)
+                      ? automation_.Get() : nullptr;
+              }
+          private:
+              const DWORD thread_;
+              bool initialized_ = false;
+              HRESULT status_ = E_FAIL;
+              Microsoft::WRL::ComPtr<IUIAutomation> automation_;
+          };
+          '@ | Set-Content -LiteralPath (Join-Path $dir 'native_uia_session.hpp') -Encoding ascii
+            @'
           #define NOMINMAX
           #include <windows.h>
           #include <UIAutomation.h>
@@ -33,6 +84,7 @@ jobs:
           #include <iostream>
           #include <thread>
           #include <cwchar>
+          #include "native_uia_session.hpp"
           using Microsoft::WRL::ComPtr;
           std::atomic<HWND> root{nullptr}, writable{nullptr}, readonlyEdit{nullptr};
           LRESULT CALLBACK WindowProc(HWND w, UINT m, WPARAM p, LPARAM l) {
@@ -94,19 +146,27 @@ jobs:
             std::thread ui(Fixture,signal);
             if(WaitForSingleObject(signal,5000)!=WAIT_OBJECT_0) { TerminateProcess(GetCurrentProcess(),2); return 2; }
             CloseHandle(signal); HWND w=root.load(); bool pass=false;
-            HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-            if(w && SUCCEEDED(init)) {
-              {
-                ComPtr<IUIAutomation> u; ComPtr<IUIAutomation2> u2;
-                HRESULT hr=CoCreateInstance(__uuidof(CUIAutomation8),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(u.GetAddressOf()));
-                if(SUCCEEDED(hr) && SUCCEEDED(u.As(&u2)) &&
-                   SUCCEEDED(u2->put_ConnectionTimeout(2000)) && SUCCEEDED(u2->put_TransactionTimeout(3000))) {
-                  bool a=Check(u.Get(),writable.load(),false), b=Check(u.Get(),readonlyEdit.load(),true);
-                  std::cout<<"NATIVE_WRITABLE="<<a<<" NATIVE_READONLY="<<b<<std::endl; pass=a&&b;
-                } else std::cerr<<"UIA initialization failed HRESULT="<<std::hex<<hr<<std::endl;
-              }
+            {
+              NativeUiaSession session;
+              if(w && session.get()) {
+                bool otherThreadRejected=false;
+                std::thread other([&]{ otherThreadRejected=session.get()==nullptr; });
+                other.join();
+                bool staRejected=false;
+                std::thread sta([&]{
+                  HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+                  if(SUCCEEDED(hr)) {
+                    { NativeUiaSession wrong; staRejected=wrong.get()==nullptr && wrong.status()==RPC_E_CHANGED_MODE; }
+                    CoUninitialize();
+                  }
+                });
+                sta.join();
+                std::cout<<"SESSION_THREAD_GUARD="<<otherThreadRejected<<" STA_REJECT="<<staRejected<<std::endl;
+                bool a=Check(session.get(),writable.load(),false), b=Check(session.get(),readonlyEdit.load(),true);
+                std::cout<<"NATIVE_WRITABLE="<<a<<" NATIVE_READONLY="<<b<<std::endl;
+                pass=a&&b&&otherThreadRejected&&staRejected;
+              } else std::cerr<<"UIA initialization failed HRESULT="<<std::hex<<session.status()<<std::endl;
             }
-            if(SUCCEEDED(init)) CoUninitialize();
             if(w) PostMessageW(w,WM_CLOSE,0,0);
             ui.join();
             std::cout<<(pass?"NATIVE_VALUE_PATTERN_PASS":"NATIVE_VALUE_PATTERN_FAIL")<<std::endl;
