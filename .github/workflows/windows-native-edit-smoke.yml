@@ -76,6 +76,42 @@ jobs:
           };
           '@ | Set-Content -LiteralPath (Join-Path $dir 'native_uia_session.hpp') -Encoding ascii
             @'
+          #pragma once
+          #include <windows.h>
+          #include <UIAutomation.h>
+          #include <wrl/client.h>
+          
+          // Read-only classification of a caller-supplied element. No action permission.
+          // Never reads a password, returns content, or treats an API error as empty.
+          enum class EditState { Unknown, WrongProcess, Password, WrongType, Disabled,
+                                 ReadOnly, Empty, NonEmpty };
+          inline EditState InspectEdit(IUIAutomationElement* e, DWORD owner) noexcept {
+              if (!e || !owner) return EditState::Unknown;
+              int pid=0; BOOL password=FALSE, enabled=FALSE; CONTROLTYPEID type=0;
+              if (FAILED(e->get_CurrentProcessId(&pid))) return EditState::Unknown;
+              if (static_cast<DWORD>(pid)!=owner) return EditState::WrongProcess;
+              if (FAILED(e->get_CurrentIsPassword(&password))) return EditState::Unknown;
+              if (password) return EditState::Password;
+              if (FAILED(e->get_CurrentControlType(&type))) return EditState::Unknown;
+              if (type!=UIA_EditControlTypeId) return EditState::WrongType;
+              if (FAILED(e->get_CurrentIsEnabled(&enabled))) return EditState::Unknown;
+              if (!enabled) return EditState::Disabled;
+              Microsoft::WRL::ComPtr<IUIAutomationValuePattern> value;
+              if (FAILED(e->GetCurrentPatternAs(UIA_ValuePatternId,
+                      IID_PPV_ARGS(value.GetAddressOf()))) || !value) return EditState::Unknown;
+              BOOL ro=FALSE;
+              if (FAILED(value->get_CurrentIsReadOnly(&ro))) return EditState::Unknown;
+              if (ro) return EditState::ReadOnly;
+              BSTR b=nullptr;
+              HRESULT hr=value->get_CurrentValue(&b);
+              EditState state=EditState::Unknown;
+              if (SUCCEEDED(hr) && b)
+                  state=SysStringLen(b)==0 ? EditState::Empty : EditState::NonEmpty;
+              SysFreeString(b);
+              return state;
+          }
+          '@ | Set-Content -LiteralPath (Join-Path $dir 'native_edit_state.hpp') -Encoding ascii
+            @'
           #define NOMINMAX
           #include <windows.h>
           #include <UIAutomation.h>
@@ -85,8 +121,9 @@ jobs:
           #include <thread>
           #include <cwchar>
           #include "native_uia_session.hpp"
+          #include "native_edit_state.hpp"
           using Microsoft::WRL::ComPtr;
-          std::atomic<HWND> root{nullptr}, writable{nullptr}, readonlyEdit{nullptr};
+          std::atomic<HWND> root{nullptr}, writable{nullptr}, readonlyEdit{nullptr}, disabledEdit{nullptr}, passwordEdit{nullptr};
           LRESULT CALLBACK WindowProc(HWND w, UINT m, WPARAM p, LPARAM l) {
             if(m==WM_DESTROY) { PostQuitMessage(0); return 0; }
             return DefWindowProcW(w,m,p,l);
@@ -101,15 +138,27 @@ jobs:
                   20,20,320,28,w,reinterpret_cast<HMENU>(101),wc.hInstance,nullptr);
                 HWND b=CreateWindowExW(0,L"EDIT",L"fixture",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_AUTOHSCROLL|ES_READONLY,
                   20,70,320,28,w,reinterpret_cast<HMENU>(102),wc.hInstance,nullptr);
-                if(a && b) {
+                HWND c=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|WS_DISABLED|ES_AUTOHSCROLL,
+                  20,110,320,28,w,reinterpret_cast<HMENU>(103),wc.hInstance,nullptr);
+                HWND d=CreateWindowExW(0,L"EDIT",L"fixture",WS_CHILD|WS_VISIBLE|WS_BORDER|ES_PASSWORD,
+                  20,145,320,28,w,reinterpret_cast<HMENU>(104),wc.hInstance,nullptr);
+                if(a && b && c && d) {
                   ShowWindow(w,SW_SHOWNOACTIVATE); UpdateWindow(w);
-                  writable.store(a); readonlyEdit.store(b); root.store(w);
+                  writable.store(a); readonlyEdit.store(b); disabledEdit.store(c); passwordEdit.store(d); root.store(w);
                 } else DestroyWindow(w);
               }
             }
             SetEvent(signal);
             if(!root.load()) return;
             MSG msg{}; while(GetMessageW(&msg,nullptr,0,0)>0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+          }
+          bool ExpectState(IUIAutomation* u, HWND h, DWORD pid, EditState expected, const char* label) {
+            ComPtr<IUIAutomationElement> e;
+            HRESULT hr=u->ElementFromHandle(h,e.GetAddressOf());
+            EditState actual=FAILED(hr) ? EditState::Unknown : InspectEdit(e.Get(),pid);
+            bool ok=SUCCEEDED(hr) && actual==expected;
+            std::cout<<"EDIT_STATE "<<label<<" actual="<<static_cast<int>(actual)<<" pass="<<ok<<std::endl;
+            return ok;
           }
           bool ValueEquals(IUIAutomationValuePattern* v,const wchar_t* expected) {
             BSTR b=nullptr; HRESULT hr=v->get_CurrentValue(&b);
@@ -162,9 +211,19 @@ jobs:
                 });
                 sta.join();
                 std::cout<<"SESSION_THREAD_GUARD="<<otherThreadRejected<<" STA_REJECT="<<staRejected<<std::endl;
-                bool a=Check(session.get(),writable.load(),false), b=Check(session.get(),readonlyEdit.load(),true);
+                DWORD pid=GetCurrentProcessId();
+                auto* u=session.get();
+                bool empty=ExpectState(u,writable.load(),pid,EditState::Empty,"empty");
+                bool ro=ExpectState(u,readonlyEdit.load(),pid,EditState::ReadOnly,"read_only");
+                bool disabled=ExpectState(u,disabledEdit.load(),pid,EditState::Disabled,"disabled");
+                bool password=ExpectState(u,passwordEdit.load(),pid,EditState::Password,"password");
+                bool wrong=ExpectState(u,writable.load(),pid==1?2:1,EditState::WrongProcess,"wrong_pid");
+                bool wrongType=ExpectState(u,w,pid,EditState::WrongType,"wrong_type");
+                bool missing=InspectEdit(nullptr,pid)==EditState::Unknown;
+                bool a=Check(u,writable.load(),false), b=Check(u,readonlyEdit.load(),true);
+                bool nonempty=ExpectState(u,writable.load(),pid,EditState::NonEmpty,"nonempty");
                 std::cout<<"NATIVE_WRITABLE="<<a<<" NATIVE_READONLY="<<b<<std::endl;
-                pass=a&&b&&otherThreadRejected&&staRejected;
+                pass=a&&b&&otherThreadRejected&&staRejected&&empty&&ro&&disabled&&password&&wrong&&wrongType&&missing&&nonempty;
               } else std::cerr<<"UIA initialization failed HRESULT="<<std::hex<<session.status()<<std::endl;
             }
             if(w) PostMessageW(w,WM_CLOSE,0,0);
