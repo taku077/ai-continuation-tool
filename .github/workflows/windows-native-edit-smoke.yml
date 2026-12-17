@@ -400,6 +400,21 @@ jobs:
           using System.Windows.Automation;
           using System.Runtime.InteropServices;
           
+          // Strict value corroboration. No discovery, writing, or authorization.
+          public static class VerifiedEditValue {
+              public static bool Matches(AutomationElement element, ValuePattern pattern, string expected) {
+                  if (element == null || pattern == null || expected == null) return false;
+                  if (element.Current.ControlType != ControlType.Edit ||
+                      element.Current.IsPassword || !element.Current.IsEnabled ||
+                      pattern.Current.IsReadOnly) return false;
+                  object readOnly = element.GetCurrentPropertyValue(ValuePattern.IsReadOnlyProperty, true);
+                  if (!(readOnly is bool) || (bool)readOnly) return false;
+                  string explicitValue = element.GetCurrentPropertyValue(ValuePattern.ValueProperty, true) as string;
+                  return explicitValue != null &&
+                      String.Equals(explicitValue, expected, StringComparison.Ordinal) &&
+                      String.Equals(pattern.Current.Value, expected, StringComparison.Ordinal);
+              }
+          }
           public static class ManagedFixtureComparison {
               [DllImport("user32.dll")]
               private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
@@ -455,10 +470,24 @@ jobs:
                           object raw;
                           Require(e.TryGetCurrentPattern(ValuePattern.Pattern, out raw), "VALUE_PATTERN");
                           ValuePattern value = raw as ValuePattern;
-                          Require(value != null && !value.Current.IsReadOnly && value.Current.Value == "", "EMPTY");
+                          Require(VerifiedEditValue.Matches(e,value,""), "EXPLICIT_EMPTY");
+                          Require(!VerifiedEditValue.Matches(e,value,null) &&
+                              !VerifiedEditValue.Matches(e,value," ") &&
+                              !VerifiedEditValue.Matches(b,value,""), "EXPLICIT_NEGATIVE");
+                          IntPtr ro = new IntPtr(BitConverter.ToInt64(handles, 16));
+                          Require(Owns(ro,root,child.Id) && ro != edit, "READONLY_IDENTITY");
+                          AutomationElement roElement = AutomationElement.FromHandle(ro);
+                          object roPattern;
+                          Require(roElement.TryGetCurrentPattern(ValuePattern.Pattern,out roPattern), "READONLY_PATTERN");
+                          Require(!VerifiedEditValue.Matches(roElement,roPattern as ValuePattern,"fixture"), "EXPLICIT_READONLY_REJECT");
+                          value.SetValue(" ");
+                          Require(VerifiedEditValue.Matches(e,value," ") &&
+                              !VerifiedEditValue.Matches(e,value,"") && !b.Current.IsEnabled, "WHITESPACE_NOT_EMPTY");
+                          value.SetValue("");
+                          Require(VerifiedEditValue.Matches(e,value,"") && !b.Current.IsEnabled, "EXPLICIT_RESET");
                           Require(Owns(edit, root, child.Id) && Owns(button, root, child.Id), "PREWRITE_IDENTITY");
                           value.SetValue("local fixture only");
-                          Require(value.Current.Value == "local fixture only", "DRAFT");
+                          Require(VerifiedEditValue.Matches(e,value,"local fixture only"), "EXPLICIT_DRAFT");
                           Require(b.Current.IsEnabled, "BUTTON_ENABLED");
                           Require(b.TryGetCurrentPattern(InvokePattern.Pattern, out raw), "INVOKE_PATTERN");
                           InvokePattern invoke = raw as InvokePattern;
